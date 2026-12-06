@@ -265,6 +265,39 @@ export function exportWorkbookWithPlan(
     }
   }
 
+  // Grand total below the products. The label "Total" in the name column is in
+  // SKIP_ROW_NAMES, so importing the exported file does not read it as a product.
+  let sumRowNumber: number | null = null
+  if (
+    source.config.mapping.price !== undefined &&
+    source.config.mapping.name !== undefined &&
+    source.products.length > 0
+  ) {
+    const productRows = source.products.map((product) => product.rowNumber)
+    const firstProductRow = Math.min(...productRows)
+    const lastProductRow = Math.max(...productRows)
+    sumRowNumber = lastProductRow + 1
+    const totalLetter = XLSX.utils.encode_col(totalColumn)
+    const sumValue = roundCurrency(
+      source.products.reduce((sum, product) => {
+        const quantity = sanitizeQuantity(planByProductId.get(product.id)?.order ?? 0)
+        return sum + roundCurrency(quantity * (product.price ?? 0))
+      }, 0),
+    )
+
+    worksheet[XLSX.utils.encode_cell({ c: source.config.mapping.name, r: sumRowNumber - 1 })] = {
+      t: 's',
+      v: 'Total',
+    }
+    worksheet[XLSX.utils.encode_cell({ c: totalColumn, r: sumRowNumber - 1 })] = {
+      t: 'n',
+      f: `SUM(${totalLetter}${firstProductRow}:${totalLetter}${lastProductRow})`,
+      v: sumValue,
+      z: '0.00',
+    }
+    ensureWorksheetRange(worksheet, totalColumn, sumRowNumber)
+  }
+
   // Drop everything above the header so the file starts directly with the column titles.
   const rowOffset = options.keepIntroRows ? 0 : source.config.headerRow - 1
   if (rowOffset > 0) {
@@ -273,6 +306,7 @@ export function exportWorkbookWithPlan(
 
   const headerRow = source.config.headerRow - rowOffset
   const productRowNumbers = source.products.map((product) => product.rowNumber - rowOffset)
+  const sumRow = sumRowNumber === null ? null : sumRowNumber - rowOffset
   const numericColumns = detectNumericColumns(
     worksheet,
     productRowNumbers,
@@ -287,10 +321,20 @@ export function exportWorkbookWithPlan(
   )
 
   const lastRow = productRowNumbers.length > 0 ? Math.max(...productRowNumbers) : headerRow
-  const columnWidths = fitColumnWidths(worksheet, headerRow, productRowNumbers)
+  const columnWidths = fitColumnWidths(
+    worksheet,
+    headerRow,
+    sumRow === null ? productRowNumbers : [...productRowNumbers, sumRow],
+  )
   worksheet['!cols'] = columnWidths
   worksheet['!margins'] = { left: 0.25, right: 0.25, top: 0.4, bottom: 0.4, header: 0.2, footer: 0.2 }
-  setPrintNames(workbook, source.config.sheetName, headerRow, columnWidths.length - 1, lastRow)
+  setPrintNames(
+    workbook,
+    source.config.sheetName,
+    headerRow,
+    columnWidths.length - 1,
+    Math.max(lastRow, sumRow ?? 0),
+  )
 
   const filename = `${source.baseName}-prefilled.xlsx`
   const output = XLSX.write(workbook, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer
@@ -303,6 +347,10 @@ export function exportWorkbookWithPlan(
     orderColumn,
     firstRow: productRowNumbers.length > 0 ? Math.min(...productRowNumbers) : null,
     lastRow,
+    sumRow:
+      sumRow === null || source.config.mapping.name === undefined
+        ? null
+        : { row: sumRow, labelColumn: source.config.mapping.name, valueColumn: totalColumn },
   })
   downloadFile(styled, filename)
   return filename
@@ -509,6 +557,7 @@ function addExportStyles(
     orderColumn: number
     firstRow: number | null
     lastRow: number
+    sumRow: { row: number; labelColumn: number; valueColumn: number } | null
   },
 ) {
   const files = unzipSync(xlsx)
@@ -532,18 +581,21 @@ function addExportStyles(
         '<scheme val="minor"/></font></fonts>',
     )
 
-  // Two new cell formats for the header row: bold + wrapped, left or right-aligned.
+  // New cell formats: bold + wrapped header (left or right-aligned) and the bold 0.00 sum.
   const xfCount = Number(/<cellXfs count="(\d+)"/.exec(patchedStyles)?.[1] ?? 0)
   const headerXf = xfCount
   const numericHeaderXf = xfCount + 1
+  const sumXf = xfCount + 2
   patchedStyles = patchedStyles
-    .replace(/<cellXfs count="\d+">/, `<cellXfs count="${xfCount + 2}">`)
+    .replace(/<cellXfs count="\d+">/, `<cellXfs count="${xfCount + 3}">`)
     .replace(
       '</cellXfs>',
       `<xf numFmtId="0" fontId="${fontCount}" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1">` +
         '<alignment vertical="bottom" wrapText="1"/></xf>' +
         `<xf numFmtId="0" fontId="${fontCount}" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1">` +
-        '<alignment horizontal="right" vertical="bottom" wrapText="1"/></xf></cellXfs>',
+        '<alignment horizontal="right" vertical="bottom" wrapText="1"/></xf>' +
+        `<xf numFmtId="2" fontId="${fontCount}" fillId="0" borderId="0" xfId="0" applyFont="1" applyNumberFormat="1"/>` +
+        '</cellXfs>',
     )
 
   const dxfCount = Number(/<dxfs count="(\d+)"/.exec(patchedStyles)?.[1] ?? 0)
@@ -569,6 +621,19 @@ function addExportStyles(
       new RegExp(`<c r="${address}"( s="\\d+")?`),
       `<c r="${address}" s="${style}"`,
     )
+  }
+
+  if (layout.sumRow) {
+    for (const [column, style] of [
+      [layout.sumRow.labelColumn, headerXf],
+      [layout.sumRow.valueColumn, sumXf],
+    ]) {
+      const address = XLSX.utils.encode_cell({ c: column, r: layout.sumRow.row - 1 })
+      patchedSheet = patchedSheet.replace(
+        new RegExp(`<c r="${address}"( s="\\d+")?`),
+        `<c r="${address}" s="${style}"`,
+      )
+    }
   }
 
   // Landscape, scaled to one page wide; as many pages tall as needed.
